@@ -1,0 +1,171 @@
+// Brief engine for a Finary One call. Plain rules, no model: every number in the brief comes from here.
+// The thresholds are EXAMPLES for the demo. In real life the advisors write them, and the evals below pin them down.
+// Real facts used: Finary Life charges 0.5 %/yr on unit-linked funds (finary.com, Nov 2026);
+// Livret A cap 22 950 €, LDDS cap 12 000 €, PEA deposit cap 150 000 €.
+
+export const FINARY_LIFE_UC_FEE = 0.005;
+
+export const DEFAULT_RULES = {
+  safetyMonths: 6,          // R1 épargne de précaution, in months of spending
+  cashExcessFactor: 1.5,    // R1 flag when liquid cash > factor x target
+  feeFloor: FINARY_LIFE_UC_FEE, // R2 compare each contract to this yearly fee
+  assumedReturn: 0.04,      // R2 hypothesis, shown on screen
+  concentration: 0.2,       // R3 one line > 20 % of financial assets
+  gapPoints: 10,            // R4 equity share gap that is worth a talk
+};
+
+// drift = what a bad deploy looks like: one threshold edited, one unit mixed up
+export const DRIFTED_RULES = { ...DEFAULT_RULES, concentration: 0.35, feeFloor: 0.5, safetyMonths: 3 };
+
+const KIND = {
+  courant: { label: "Compte courant", liquid: true, equity: 0 },
+  livret: { label: "Livret", liquid: true, equity: 0 },
+  pel: { label: "PEL", liquid: false, equity: 0 },
+  av: { label: "Assurance vie", liquid: false, equity: null }, // uses ucShare
+  pea: { label: "PEA", liquid: false, equity: 1 },
+  cto: { label: "Compte-titres", liquid: false, equity: 1 },
+  action: { label: "Action en direct", liquid: false, equity: 1, single: true },
+  crypto: { label: "Crypto", liquid: false, equity: 1, single: true },
+  scpi: { label: "SCPI", liquid: false, equity: 0, real: true },
+  immo: { label: "Immobilier", liquid: false, equity: 0, real: true },
+};
+export const kindLabel = (k) => KIND[k].label;
+
+export function targetEquity(horizon, risk) {
+  const adj = { prudent: -20, "équilibré": 0, dynamique: 10 }[risk] ?? 0;
+  return Math.max(10, Math.min(90, horizon * 4 + 20 + adj));
+}
+
+const feeCost = (amount, fee, floor, r, years) =>
+  Math.max(0, amount * (Math.pow(1 + r - floor, years) - Math.pow(1 + r - fee, years)));
+
+export const eur = (n) => Math.round(n).toLocaleString("fr-FR").replace(/ | /g, " ") + " €";
+export const pct = (x) => (Math.round(x * 100) / 100).toLocaleString("fr-FR", { maximumFractionDigits: Math.abs(x) < 5 ? 2 : 1 }) + " %";
+
+export function brief(p, rules = DEFAULT_RULES) {
+  const H = p.holdings;
+  const fin = H.filter((h) => !KIND[h.kind].real);
+  const finTotal = fin.reduce((s, h) => s + h.amount, 0);
+  const total = H.reduce((s, h) => s + h.amount, 0) - (p.debt || 0);
+  const liquid = H.filter((h) => KIND[h.kind].liquid).reduce((s, h) => s + h.amount, 0);
+  const safety = rules.safetyMonths * p.spend;
+  const invest = Math.max(1, finTotal - Math.min(liquid, safety));
+  const eqOf = (h) => (KIND[h.kind].equity ?? h.ucShare ?? 0) * h.amount;
+  const equity = fin.reduce((s, h) => s + eqOf(h), 0);
+  const eqNow = (equity / invest) * 100;
+  const eqTarget = targetEquity(p.horizon, p.risk);
+  const out = [];
+
+  // R1 safety cushion
+  if (liquid > safety * rules.cashExcessFactor)
+    out.push({ id: "R1", tone: "warn", impact: liquid - safety, title: `${eur(liquid - safety)} de liquidités au-delà de ${rules.safetyMonths} mois de dépenses`, why: `Comptes courants et livrets : ${eur(liquid)}. Coussin visé : ${rules.safetyMonths} × ${eur(p.spend)} = ${eur(safety)}.` });
+  else if (liquid < safety)
+    out.push({ id: "R1", tone: "stop", impact: safety - liquid, title: `Coussin de sécurité trop court de ${eur(safety - liquid)}`, why: `Liquidités : ${eur(liquid)}, pour ${eur(safety)} visés (${rules.safetyMonths} mois de dépenses).` });
+
+  // R2 contract fees vs Finary Life
+  for (const h of H.filter((h) => h.fee != null && h.fee > rules.feeFloor)) {
+    const cost = feeCost(h.amount, h.fee, rules.feeFloor, rules.assumedReturn, p.horizon);
+    out.push({ id: "R2", tone: "warn", impact: cost, title: `${h.name} : ${eur(cost)} de frais en plus sur ${p.horizon} ans`, why: `${pct(h.fee * 100)} par an contre ${pct(rules.feeFloor * 100)} chez Finary Life, sur ${eur(h.amount)}, à ${pct(rules.assumedReturn * 100)} de rendement supposé.` });
+  }
+
+  // R3 concentration: single lines only (one stock, one coin), never a whole envelope
+  for (const h of fin.filter((h) => h.amount / finTotal > rules.concentration))
+    if (KIND[h.kind].single)
+      out.push({ id: "R3", tone: "stop", impact: h.amount - finTotal * rules.concentration, title: `${pct((h.amount / finTotal) * 100)} du patrimoine financier sur une seule ligne : ${h.name.toLowerCase()}`, why: `Une seule ligne au-dessus de ${pct(rules.concentration * 100)}. À discuter avant toute nouvelle allocation.` });
+
+  // R4 allocation gap
+  const gap = eqTarget - eqNow;
+  if (Math.abs(gap) > rules.gapPoints)
+    out.push({ id: "R4", tone: gap > 0 ? "warn" : "stop", impact: (Math.abs(gap) / 100) * invest, title: gap > 0 ? `Sous-exposé aux actions : ${pct(eqNow)} pour ${pct(eqTarget)} visés` : `Trop exposé au risque : ${pct(eqNow)} pour ${pct(eqTarget)} visés`, why: `Cible pour ${p.horizon} ans, profil ${p.risk}. Base : hors coussin de sécurité, hors immobilier (${eur(invest)}).` });
+
+  out.sort((a, b) => b.impact - a.impact);
+
+  const qs = [];
+  if (!H.some((h) => h.kind === "pea") && p.horizon >= 5 && eqTarget > 30) qs.push("Pas de PEA : souhaitez-vous en ouvrir un ? (plafond de versements 150 000 €)");
+  const oldAv = H.find((h) => h.kind === "av" && h.since && 2026 - h.since >= 8);
+  if (oldAv) qs.push(`Assurance vie ouverte en ${oldAv.since}, plus de 8 ans : la garder pour son antériorité fiscale ?`);
+  if (out.some((f) => f.id === "R3")) qs.push("Cette position concentrée est-elle un choix, ou une contrainte (actions bloquées, plus-value latente) ?");
+  if (p.goal) qs.push(`Objectif « ${p.goal} » : quel montant, et à quelle date ?`);
+
+  const facts = new Set();
+  const add = (s) => (s.match(/\d[\d ]*(?:,\d+)?/g) || []).forEach((n) => facts.add(n.trim()));
+  out.forEach((f) => { add(f.title); add(f.why); });
+  add(eur(total)); add(eur(finTotal));
+
+  return { total, finTotal, liquid, safety, eqNow, eqTarget, invest, findings: out, questions: qs.slice(0, 3), facts };
+}
+
+// The model would write this mail. Here it is a template, and check() is the guard every model draft goes through:
+// each number in the draft must exist in the brief, or the draft is blocked.
+export function draftMail(p, b) {
+  const top = b.findings.slice(0, 2);
+  const lines = [
+    `Bonjour ${p.first},`,
+    `Merci pour notre échange. Voici les deux points que nous avons vus ensemble :`,
+    ...top.map((f) => `- ${f.title}.`),
+    `Je vous propose une allocation cible avec ${pct(b.eqTarget)} en actions, adaptée à votre horizon de ${p.horizon} ans.`,
+    `À très vite,`,
+  ];
+  return lines.join("\n");
+}
+
+export function check(text, b, p) {
+  const nums = (text.match(/\d[\d ]*(?:,\d+)?/g) || []).map((n) => n.trim()).filter((n) => n.length);
+  const allowed = new Set([...b.facts, String(p.horizon), String(b.eqTarget).replace(".", ",")]);
+  const bad = nums.filter((n) => !allowed.has(n));
+  return { total: nums.length, bad };
+}
+
+// Evals: what a correct decision looks like, pinned as small cases. Run on every rule change.
+const base = { first: "Test", spend: 2000, horizon: 15, risk: "équilibré" };
+export const EVALS = [
+  { name: "Trop de cash sur le compte courant", p: { ...base, holdings: [{ name: "Compte", kind: "courant", amount: 40000 }, { name: "PEA", kind: "pea", amount: 30000 }] }, expect: (b) => b.findings.some((f) => f.id === "R1" && f.tone === "warn") },
+  { name: "Coussin trop court", p: { ...base, holdings: [{ name: "Compte", kind: "courant", amount: 3000 }, { name: "PEA", kind: "pea", amount: 50000 }] }, expect: (b) => b.findings.some((f) => f.id === "R1" && f.tone === "stop") },
+  { name: "Coussin juste : rien à dire", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "PEA", kind: "pea", amount: 40000 }] }, expect: (b) => !b.findings.some((f) => f.id === "R1") },
+  { name: "Assurance vie à 0,85 % signalée", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "AV banque", kind: "av", amount: 50000, fee: 0.0085, ucShare: 0.6 }] }, expect: (b) => b.findings.some((f) => f.id === "R2") },
+  { name: "Assurance vie à 0,5 % non signalée", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "AV", kind: "av", amount: 50000, fee: 0.005, ucShare: 0.6 }] }, expect: (b) => !b.findings.some((f) => f.id === "R2") },
+  { name: "Action employeur à 30 % signalée", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "Actions employeur", kind: "action", amount: 30000 }, { name: "PEA", kind: "pea", amount: 58000 }] }, expect: (b) => b.findings.some((f) => f.id === "R3") },
+  { name: "PEA à 60 % : une enveloppe, pas une ligne", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "PEA", kind: "pea", amount: 18000 }] }, expect: (b) => !b.findings.some((f) => f.id === "R3") },
+  { name: "Immobilier exclu du calcul actions", p: { ...base, holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }, { name: "PEA", kind: "pea", amount: 40000 }, { name: "Appartement", kind: "immo", amount: 300000 }] }, expect: (b) => Math.round(b.eqNow) === 100 },
+  { name: "Profil prudent, 3 ans : cible basse", p: { ...base, horizon: 3, risk: "prudent", holdings: [{ name: "Livret A", kind: "livret", amount: 12000 }] }, expect: (b) => b.eqTarget === 12 },
+  { name: "L'email ne cite que des chiffres du brief", p: { ...base, holdings: [{ name: "Compte", kind: "courant", amount: 40000 }, { name: "AV banque", kind: "av", amount: 50000, fee: 0.0085, ucShare: 0.6 }] }, expect: (b, p) => check(draftMail(p, b), b, p).bad.length === 0 },
+];
+
+export function runEvals(rules) {
+  return EVALS.map((e) => { const b = brief(e.p, rules); return { name: e.name, ok: !!e.expect(b, e.p) }; });
+}
+
+// Fictional prospects. Not real Finary users.
+export const PROSPECTS = [
+  {
+    key: "camille", first: "Camille", who: "Camille, 34 ans, cadre à Lyon", spend: 2800, horizon: 20, risk: "dynamique", goal: "acheter à Lyon d'ici 5 ans",
+    holdings: [
+      { name: "Compte courant", kind: "courant", amount: 18000 },
+      { name: "Livret A", kind: "livret", amount: 22950 },
+      { name: "LDDS", kind: "livret", amount: 12000 },
+      { name: "Assurance vie de sa banque", kind: "av", amount: 45000, fee: 0.0085, ucShare: 0.2, since: 2019 },
+      { name: "PEA (ETF monde)", kind: "pea", amount: 30000 },
+      { name: "Actions de son employeur", kind: "action", amount: 38000 },
+    ],
+  },
+  {
+    key: "hugo", first: "Hugo", who: "Hugo, 52 ans, chef d'entreprise à Nantes", spend: 6500, horizon: 10, risk: "équilibré", goal: "",
+    debt: 120000,
+    holdings: [
+      { name: "Compte courant", kind: "courant", amount: 9000 },
+      { name: "Assurance vie de 2004", kind: "av", amount: 320000, fee: 0.0096, ucShare: 0.3, since: 2004 },
+      { name: "Bitcoin", kind: "crypto", amount: 85000 },
+      { name: "SCPI", kind: "scpi", amount: 60000 },
+      { name: "Appartement locatif", kind: "immo", amount: 410000 },
+    ],
+  },
+  {
+    key: "ines", first: "Inès", who: "Inès et Marc, 41 ans, deux enfants, à Lille", spend: 5200, horizon: 12, risk: "équilibré", goal: "les études des enfants",
+    holdings: [
+      { name: "Comptes courants", kind: "courant", amount: 6000 },
+      { name: "Livrets A", kind: "livret", amount: 15000 },
+      { name: "PEL", kind: "pel", amount: 40000 },
+      { name: "Assurances vie (2 contrats)", kind: "av", amount: 70000, fee: 0.01, ucShare: 0.25, since: 2015 },
+    ],
+  },
+];
